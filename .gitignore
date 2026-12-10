@@ -1,0 +1,5 @@
+/target/
+perf.jsonl
+/.claude/
+/demo/out/
+/demo/__pycache__/

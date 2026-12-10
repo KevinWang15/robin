@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      notarize_macos:
+        description: Sign and notarize the Mac app for distribution
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # Every push to main gets a full run (the macOS bench takes a while);
+  # only superseded pull request runs are cancelled.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install gpui's Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libfontconfig-dev libfreetype-dev libxcb1-dev libx11-xcb-dev libssl-dev
+      - run: cargo test --workspace --locked
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      # Release builds use the committed precompiled shaders (no fxc needed).
+      - run: cargo build --release --locked -p robin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: robin-windows
+          path: target/release/robin.exe
+
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      # gpui compiles its Metal shaders at build time; newer Xcode versions ship
+      # the Metal toolchain as a separate download.
+      - name: Ensure Metal toolchain
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal --version
+          fi
+      - run: cargo test --workspace --locked
+      - name: Build universal release binary
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin -p robin
+          cargo build --release --locked --target x86_64-apple-darwin -p robin
+      - name: Package Robin.app
+        run: |
+          packaging/macos/package.sh target/macos-bundle \
+            target/aarch64-apple-darwin/release/robin \
+            target/x86_64-apple-darwin/release/robin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: robin-macos
+          path: target/macos-bundle/Robin-macos.zip
+          compression-level: 0
+
+  notarize:
+    name: Sign and notarize macOS download
+    if: github.event_name == 'workflow_dispatch' && inputs.notarize_macos && github.ref == 'refs/heads/main'
+    needs: macos
+    runs-on: macos-latest
+    timeout-minutes: 45
+    environment: macos-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: robin-macos
+          path: unsigned
+      - name: Sign, notarize and verify the final ZIP with Gatekeeper
+        env:
+          MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          MAC_NOTARY_APPLE_ID: ${{ secrets.MAC_NOTARY_APPLE_ID }}
+          MAC_NOTARY_APP_PASSWORD: ${{ secrets.MAC_NOTARY_APP_PASSWORD }}
+          MAC_TEAM_ID: ${{ secrets.MAC_TEAM_ID }}
+        run: bash packaging/macos/notarize.sh unsigned/Robin-macos.zip Robin com.kevinwang15.robin signed/Robin-macos.zip arm64 x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: robin-macos-notarized
+          path: signed/Robin-macos.zip
+          if-no-files-found: error
+          compression-level: 0
