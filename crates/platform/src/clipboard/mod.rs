@@ -29,12 +29,15 @@ pub enum ClipEventKind {
 
 pub type OnClip = Box<dyn Fn(ClipEvent) + Send + 'static>;
 
-/// Limits applied while reading, before anything large is copied out of the
-/// clipboard.
+/// Limits and options applied while reading, before anything large or private
+/// is copied out of the clipboard.
 #[derive(Clone, Copy, Debug)]
 pub struct ReadLimits {
     pub max_text_bytes: usize,
     pub max_image_bytes: usize,
+    /// When true, copies with OS private/transient markers are kept instead of
+    /// skipped with `Skip::Private`.
+    pub ignore_private_markers: bool,
 }
 
 pub fn now_ms() -> i64 {
@@ -68,6 +71,15 @@ impl Watcher {
             let _ = (limits, on_clip);
             Ok(None)
         }
+    }
+
+    /// Updates whether OS private/transient clipboard markers are ignored on
+    /// subsequent reads.
+    pub fn set_ignore_private_markers(&self, ignore: bool) {
+        #[cfg(any(windows, target_os = "macos"))]
+        self.inner.set_ignore_private_markers(ignore);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = ignore;
     }
 
     /// Puts `content` on the clipboard, marked as Robin's own write for

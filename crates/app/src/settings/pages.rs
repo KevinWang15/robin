@@ -1033,6 +1033,18 @@ fn clipboard(v: &mut SettingsView, cx: &mut Cx) -> AnyElement {
             cx,
             |c, on| c.clipboard.show_skipped = on,
         ),
+        toggle_row(
+            v,
+            "cb-ignore-private",
+            "Keep copies marked private",
+            Some(
+                "Override app private and transient markers (for apps that mark copies private by mistake). Excluded apps below are still skipped."
+                    .into(),
+            ),
+            cb.ignore_private_markers,
+            cx,
+            |c, on| c.clipboard.ignore_private_markers = on,
+        ),
     ];
     if cfg!(target_os = "macos") && !robin_platform::clipboard::can_paste() {
         history_rows.push(note(
@@ -1092,6 +1104,11 @@ fn clipboard(v: &mut SettingsView, cx: &mut Cx) -> AnyElement {
             row("History", Some(entries), clear),
         ],
     );
+    let excluded_empty = if cb.ignore_private_markers {
+        "No apps excluded. Private markers are currently ignored — add password managers here to skip them."
+    } else {
+        "No apps excluded. Apps that mark copies private (password managers) are skipped anyway."
+    };
     let excluded_rows = string_list(
         v,
         "cb-excluded",
@@ -1101,7 +1118,7 @@ fn clipboard(v: &mut SettingsView, cx: &mut Cx) -> AnyElement {
         } else {
             "1Password"
         },
-        "No apps excluded. Apps that mark copies private (password managers) are skipped anyway.",
+        excluded_empty,
         cx,
         |c, items| c.clipboard.excluded_apps = items,
     );

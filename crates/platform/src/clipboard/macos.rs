@@ -71,6 +71,7 @@ pub fn can_paste() -> bool {
 
 pub struct Watcher {
     stop: Arc<AtomicBool>,
+    ignore_private_markers: Arc<AtomicBool>,
     write_lock: Mutex<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -79,6 +80,8 @@ impl Watcher {
     pub fn start(limits: ReadLimits, on_clip: OnClip) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let ignore_private_markers = Arc::new(AtomicBool::new(limits.ignore_private_markers));
+        let ignore_flag = ignore_private_markers.clone();
         let initial_count = autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount());
         let handle = thread::Builder::new()
             .name("clipboard-watcher".into())
@@ -108,7 +111,9 @@ impl Watcher {
                                 })),
                             });
                         }
-                        let kind = read_pasteboard(&pb, &limits);
+                        let mut read_limits = limits;
+                        read_limits.ignore_private_markers = ignore_flag.load(Ordering::Relaxed);
+                        let kind = read_pasteboard(&pb, &read_limits);
                         on_clip(ClipEvent {
                             at,
                             source_app,
@@ -119,9 +124,14 @@ impl Watcher {
             })?;
         Ok(Watcher {
             stop,
+            ignore_private_markers,
             write_lock: Mutex::new(()),
             thread: Some(handle),
         })
+    }
+
+    pub fn set_ignore_private_markers(&self, ignore: bool) {
+        self.ignore_private_markers.store(ignore, Ordering::Relaxed);
     }
 
     pub fn write(&self, content: &Content, id: &str) -> Result<()> {
@@ -228,9 +238,11 @@ fn read_pasteboard(pb: &NSPasteboard, limits: &ReadLimits) -> ClipEventKind {
         return ClipEventKind::OwnWrite(id.to_string());
     }
 
-    for marker in PRIVATE_TYPES {
-        if has_type(&types, marker) {
-            return skip(Skip::Private((*marker).to_string()));
+    if !limits.ignore_private_markers {
+        for marker in PRIVATE_TYPES {
+            if has_type(&types, marker) {
+                return skip(Skip::Private((*marker).to_string()));
+            }
         }
     }
 
@@ -448,6 +460,7 @@ mod tests {
         ReadLimits {
             max_text_bytes: 4 << 20,
             max_image_bytes: 64 << 20,
+            ignore_private_markers: false,
         }
     }
 
@@ -481,21 +494,35 @@ mod tests {
                 if text == "hello mac" && h == "<b>hello mac</b>"
             ));
 
-            // 2. Private marker is skipped with marker name
-            pb.clearContents();
-            pb.setString_forType(
-                &NSString::from_str("secret"),
-                &NSString::from_str(TYPE_TEXT),
-            );
-            pb.setData_forType(
-                Some(&NSData::new()),
-                &NSString::from_str("org.nspasteboard.ConcealedType"),
-            );
-            assert!(matches!(
-                read_pasteboard(&pb, &limits()),
-                ClipEventKind::Captured(Capture::Skipped(Skip::Private(ref m)))
-                if m == "org.nspasteboard.ConcealedType"
-            ));
+            // 2. Private markers are skipped by default, and kept when overridden
+            let keep_private = ReadLimits {
+                ignore_private_markers: true,
+                ..limits()
+            };
+            for &marker in PRIVATE_TYPES {
+                pb.clearContents();
+                pb.setString_forType(
+                    &NSString::from_str("secret"),
+                    &NSString::from_str(TYPE_TEXT),
+                );
+                pb.setData_forType(Some(&NSData::new()), &NSString::from_str(marker));
+                assert!(
+                    matches!(
+                        read_pasteboard(&pb, &limits()),
+                        ClipEventKind::Captured(Capture::Skipped(Skip::Private(ref m)))
+                        if m.as_str() == marker
+                    ),
+                    "expected {marker} to be skipped by default"
+                );
+                assert!(
+                    matches!(
+                        read_pasteboard(&pb, &keep_private),
+                        ClipEventKind::Captured(Capture::Content(Content::Text { ref text, html: None }))
+                        if text == "secret"
+                    ),
+                    "expected {marker} to be captured when ignore_private_markers is true"
+                );
+            }
 
             // 3. Size limit enforced before storing
             pb.clearContents();
@@ -506,6 +533,7 @@ mod tests {
             let small = ReadLimits {
                 max_text_bytes: 4,
                 max_image_bytes: 4,
+                ignore_private_markers: false,
             };
             assert!(matches!(
                 read_pasteboard(&pb, &small),
@@ -529,7 +557,7 @@ mod tests {
                 }))
             ));
 
-            // 5. OwnWrite round-trip for Text, Image, and Files
+            // 5. OwnWrite round-trip for Text, Image, and Files (still OwnWrite when ignoring private markers)
             for (id, content) in [
                 (
                     "entry-text",
@@ -552,6 +580,10 @@ mod tests {
                 assert!(
                     matches!(read_pasteboard(&pb, &limits()), ClipEventKind::OwnWrite(ref got) if got == id),
                     "expected OwnWrite({id})"
+                );
+                assert!(
+                    matches!(read_pasteboard(&pb, &keep_private), ClipEventKind::OwnWrite(ref got) if got == id),
+                    "expected OwnWrite({id}) with ignore_private_markers"
                 );
             }
 

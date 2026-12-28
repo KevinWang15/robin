@@ -100,6 +100,11 @@ pub struct Clipboard {
     pub excluded_apps: Vec<String>,
     /// List skipped copies (dimmed) with the reason.
     pub show_skipped: bool,
+    /// Override OS private/transient clipboard markers and keep the copy anyway
+    /// (for apps that mark copies private by mistake). Optional in the file:
+    /// added after the first release of this format.
+    #[serde(default)]
+    pub ignore_private_markers: bool,
 }
 
 impl Default for Clipboard {
@@ -116,6 +121,7 @@ impl Default for Clipboard {
             max_entries: 5000,
             excluded_apps: Vec::new(),
             show_skipped: true,
+            ignore_private_markers: false,
         }
     }
 }
@@ -559,6 +565,24 @@ mod tests {
         v.as_object_mut().unwrap().remove("clipboard");
         let c = Config::from_json(&v.to_string()).unwrap();
         assert_eq!(c.clipboard, Clipboard::default());
+    }
+
+    #[test]
+    fn clipboard_ignore_private_markers_defaults_false_and_round_trips() {
+        let mut v: serde_json::Value = serde_json::from_str(&Config::default().to_json()).unwrap();
+        let cb = v["clipboard"].as_object_mut().unwrap();
+        assert_eq!(
+            cb.get("ignorePrivateMarkers"),
+            Some(&serde_json::json!(false))
+        );
+        cb.remove("ignorePrivateMarkers");
+        let loaded = Config::from_json(&v.to_string()).unwrap();
+        assert!(!loaded.clipboard.ignore_private_markers);
+
+        let mut custom = Config::default();
+        custom.clipboard.ignore_private_markers = true;
+        let parsed = Config::from_json(&custom.to_json()).unwrap();
+        assert!(parsed.clipboard.ignore_private_markers);
     }
 
     #[test]

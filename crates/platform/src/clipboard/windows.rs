@@ -8,6 +8,8 @@
 //! holds the clipboard open.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
@@ -84,6 +86,7 @@ impl Formats {
 pub struct Watcher {
     /// The message-only window, also the owner for our clipboard writes.
     hwnd: usize,
+    ignore_private_markers: Arc<AtomicBool>,
 }
 
 static WAKE: std::sync::OnceLock<SyncSender<()>> = std::sync::OnceLock::new();
@@ -145,6 +148,8 @@ impl Watcher {
                 }
             })?;
         let hwnd = hwnd_rx.recv()?.map_err(anyhow::Error::msg)?;
+        let ignore_private_markers = Arc::new(AtomicBool::new(limits.ignore_private_markers));
+        let ignore_flag = ignore_private_markers.clone();
         thread::Builder::new()
             .name("clipboard-reader".into())
             .spawn(move || {
@@ -156,7 +161,9 @@ impl Watcher {
                         continue;
                     }
                     let at = now_ms();
-                    let (source_app, kind) = read(hwnd, &formats, &limits);
+                    let mut read_limits = limits;
+                    read_limits.ignore_private_markers = ignore_flag.load(Ordering::Relaxed);
+                    let (source_app, kind) = read(hwnd, &formats, &read_limits);
                     // Reading can render delayed formats, which bumps the number again.
                     last_seq = unsafe { GetClipboardSequenceNumber() };
                     on_clip(ClipEvent {
@@ -166,7 +173,14 @@ impl Watcher {
                     });
                 }
             })?;
-        Ok(Watcher { hwnd })
+        Ok(Watcher {
+            hwnd,
+            ignore_private_markers,
+        })
+    }
+
+    pub fn set_ignore_private_markers(&self, ignore: bool) {
+        self.ignore_private_markers.store(ignore, Ordering::Relaxed);
     }
 
     pub fn write(&self, content: &Content, id: &str) -> Result<()> {
@@ -316,6 +330,32 @@ fn format_names() -> String {
     }
 }
 
+fn should_skip_private(
+    ignore_private_markers: bool,
+    has_exclude: impl FnOnce() -> bool,
+    has_viewer_ignore: impl FnOnce() -> bool,
+    history_bytes: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Skip> {
+    if ignore_private_markers {
+        return None;
+    }
+    if has_exclude() {
+        return Some(Skip::Private(
+            "ExcludeClipboardContentFromMonitorProcessing".into(),
+        ));
+    }
+    if has_viewer_ignore() {
+        return Some(Skip::Private("Clipboard Viewer Ignore".into()));
+    }
+    if let Some(v) = history_bytes()
+        && v.len() >= 4
+        && u32::from_le_bytes([v[0], v[1], v[2], v[3]]) == 0
+    {
+        return Some(Skip::Private("CanIncludeInClipboardHistory = 0".into()));
+    }
+    None
+}
+
 fn read(owner: usize, f: &Formats, limits: &ReadLimits) -> (Option<String>, ClipEventKind) {
     let skip = |s| ClipEventKind::Captured(Capture::Skipped(s));
     let Some(_open) = open(owner as HWND) else {
@@ -337,25 +377,13 @@ fn read(owner: usize, f: &Formats, limits: &ReadLimits) -> (Option<String>, Clip
             ),
         );
     }
-    if has(f.exclude) {
-        return (
-            app,
-            skip(Skip::Private(
-                "ExcludeClipboardContentFromMonitorProcessing".into(),
-            )),
-        );
-    }
-    if has(f.viewer_ignore) {
-        return (app, skip(Skip::Private("Clipboard Viewer Ignore".into())));
-    }
-    if let Some(Ok(v)) = data(f.history, 16)
-        && v.len() >= 4
-        && u32::from_le_bytes([v[0], v[1], v[2], v[3]]) == 0
-    {
-        return (
-            app,
-            skip(Skip::Private("CanIncludeInClipboardHistory = 0".into())),
-        );
+    if let Some(s) = should_skip_private(
+        limits.ignore_private_markers,
+        || has(f.exclude),
+        || has(f.viewer_ignore),
+        || data(f.history, 16).and_then(Result::ok),
+    ) {
+        return (app, skip(s));
     }
     (app, ClipEventKind::Captured(read_content(f, limits)))
 }
@@ -533,4 +561,56 @@ pub fn paste_into(target: Target) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_markers_respect_default_and_override() {
+        assert_eq!(
+            should_skip_private(false, || true, || false, || None),
+            Some(Skip::Private(
+                "ExcludeClipboardContentFromMonitorProcessing".into()
+            ))
+        );
+        assert_eq!(
+            should_skip_private(false, || false, || true, || None),
+            Some(Skip::Private("Clipboard Viewer Ignore".into()))
+        );
+        assert_eq!(
+            should_skip_private(
+                false,
+                || false,
+                || false,
+                || Some(0u32.to_le_bytes().to_vec())
+            ),
+            Some(Skip::Private("CanIncludeInClipboardHistory = 0".into()))
+        );
+        assert_eq!(
+            should_skip_private(
+                false,
+                || false,
+                || false,
+                || Some(1u32.to_le_bytes().to_vec())
+            ),
+            None
+        );
+        assert_eq!(
+            should_skip_private(false, || false, || false, || None),
+            None
+        );
+
+        // Overriding skips all private-marker checks without probing them.
+        assert_eq!(
+            should_skip_private(
+                true,
+                || panic!("exclude shouldn't be checked"),
+                || panic!("viewer_ignore shouldn't be checked"),
+                || panic!("history shouldn't be checked"),
+            ),
+            None
+        );
+    }
 }

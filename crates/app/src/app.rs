@@ -376,6 +376,7 @@ fn start_clipboard(
     let read = robin_platform::clipboard::ReadLimits {
         max_text_bytes: limits.max_text_bytes,
         max_image_bytes: limits.max_image_bytes,
+        ignore_private_markers: c.ignore_private_markers,
     };
     let watcher = robin_platform::clipboard::Watcher::start(
         read,
@@ -752,6 +753,9 @@ impl State {
                 cx.update_global::<Clipboard, _>(|clip, _| {
                     clip.show_skipped = c.show_skipped;
                     clip.excluded_apps = c.excluded_apps.iter().map(|a| a.to_lowercase()).collect();
+                    if let Some(watcher) = &clip.watcher {
+                        watcher.set_ignore_private_markers(c.ignore_private_markers);
+                    }
                 });
             }
         });

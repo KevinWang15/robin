@@ -199,7 +199,8 @@ MetalToolchain` if `xcrun metal` is missing).
    - Wayland: `ext-data-control-v1` / `zwlr_data_control_manager_v1` where
      the compositor offers it (KDE, wlroots). GNOME doesn't: there the
      history should say capture isn't available on this desktop.
-   - Private markers: `x-kde-passwordManagerHint = secret` → `Skip::Private`.
+   - Private markers: `x-kde-passwordManagerHint = secret` → `Skip::Private`
+     (unless `ignore_private_markers` is enabled).
    - Own writes: a private target (`application/x-robin-write`).
    - Writing back: own the selection and serve requests (X11 needs a thread
      that answers `SelectionRequest` until another app takes ownership).

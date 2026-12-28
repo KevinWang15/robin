@@ -39,9 +39,13 @@ Rules:
   - Linux X11: XFixes selection notifications for `CLIPBOARD`. Wayland: the
     `wlr-data-control` / `ext-data-control` protocol where the compositor offers
     it. GNOME doesn't, so there the history says that capture isn't available.
-- **Private markers honored**: Windows `ExcludeClipboardContentFromMonitorProcessing`,
+- **Private markers honored by default**: Windows `ExcludeClipboardContentFromMonitorProcessing`,
   `CanIncludeInClipboardHistory = 0`, `Clipboard Viewer Ignore`; macOS
-  `org.nspasteboard.ConcealedType` / `TransientType`. Each skip names the marker.
+  `org.nspasteboard.ConcealedType` / `TransientType` / `com.agilebits.onepassword`.
+  Each skip names the marker. Setting `clipboard.ignorePrivateMarkers` to `true`
+  (**Settings → Clipboard → Keep copies marked private**) overrides these markers
+  and keeps everything anyway — useful when buggy software marks normal copies
+  private by mistake (excluded apps are still skipped).
 - **Excluded apps** (Settings) are skipped with the reason "excluded app".
 
 ## 2. Search: literal, predictable
