@@ -5262,7 +5262,7 @@ dependencies = [
 
 [[package]]
 name = "robin"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5285,7 +5285,7 @@ dependencies = [
 
 [[package]]
 name = "robin-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5302,7 +5302,7 @@ dependencies = [
 
 [[package]]
 name = "robin-platform"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "arc-swap",
