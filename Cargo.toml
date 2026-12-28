@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/app", "crates/core", "crates/platform"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 license = "MIT"
 
@@ -14,8 +14,8 @@ codegen-units = 1
 
 [workspace.dependencies]
 # The gpui fork (PLAN.md §6.1); Robin's changes to gpui are commits there.
-gpui = { git = "https://github.com/KevinWang15/gpui", rev = "f6279d5a4597ea1b17de3950fc1d88d18888c46e" }
-gpui_platform = { git = "https://github.com/KevinWang15/gpui", rev = "f6279d5a4597ea1b17de3950fc1d88d18888c46e", features = ["font-kit", "x11", "wayland"] }
+gpui = { git = "https://github.com/KevinWang15/gpui", rev = "4c4014b8508beb93b6bd95f28cfa787cedac0bdf" }
+gpui_platform = { git = "https://github.com/KevinWang15/gpui", rev = "4c4014b8508beb93b6bd95f28cfa787cedac0bdf", features = ["font-kit", "x11", "wayland"] }
 robin-core = { path = "crates/core" }
 robin-platform = { path = "crates/platform" }
 anyhow = "1"
