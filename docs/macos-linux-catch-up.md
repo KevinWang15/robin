@@ -129,7 +129,7 @@ MetalToolchain` if `xcrun metal` is missing).
      `Content::Text`; images (`public.png`, else `public.tiff` converted to
      PNG) → `Content::Image`.
    - Honor `org.nspasteboard.ConcealedType` and `org.nspasteboard.TransientType`
-     (→ `Skip::Private(<type>)`), and size limits (`ReadLimits`).
+     (→ `Skip::Private(<type>)`), and size limits (`CaptureConfig`).
    - Source app: `NSWorkspace.frontmostApplication` at capture time (the
      pasteboard has no owner); use its localized name.
    - Mark Robin's own writes with a private type (e.g.

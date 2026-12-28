@@ -373,13 +373,9 @@ fn start_clipboard(
     };
     let store = robin_core::clipboard::ClipStore::open(&paths.data.join("clipboard.db"), limits)?;
     let clip_events = events.clone();
-    let read = robin_platform::clipboard::ReadLimits {
-        max_text_bytes: limits.max_text_bytes,
-        max_image_bytes: limits.max_image_bytes,
-        ignore_private_markers: c.ignore_private_markers,
-    };
+    let capture = robin_platform::clipboard::CaptureConfig::from_config(c);
     let watcher = robin_platform::clipboard::Watcher::start(
-        read,
+        capture,
         Box::new(move |e| {
             let _ = clip_events.unbounded_send(Event::Clip(e));
         }),
@@ -394,7 +390,6 @@ fn start_clipboard(
         store,
         watcher: watcher.map(Arc::new),
         show_skipped: c.show_skipped,
-        excluded_apps: c.excluded_apps.iter().map(|a| a.to_lowercase()).collect(),
     });
     Ok(())
 }
@@ -532,7 +527,6 @@ impl State {
         visible: bool,
         cx: &mut AsyncApp,
     ) {
-        use robin_core::clipboard::{Capture, Skip};
         use robin_platform::clipboard::ClipEventKind;
         let stored = cx.update(|cx| {
             let Some(c) = cx.try_global::<Clipboard>() else {
@@ -542,17 +536,6 @@ impl State {
                 // Robin pasted an entry; it already moved to the top.
                 ClipEventKind::OwnWrite(_) => false,
                 ClipEventKind::Captured(capture) => {
-                    let app = e.source_app.as_deref().map(str::to_lowercase);
-                    let excluded = app.as_ref().is_some_and(|a| {
-                        c.excluded_apps.iter().any(|x| {
-                            a == x || a.trim_end_matches(".exe") == x.trim_end_matches(".exe")
-                        })
-                    });
-                    let capture = if excluded {
-                        Capture::Skipped(Skip::ExcludedApp)
-                    } else {
-                        capture
-                    };
                     c.store.add(capture, e.source_app.clone(), e.at);
                     true
                 }
@@ -747,18 +730,21 @@ impl State {
         }
         // Clipboard options that apply at once (retention and turning
         // capture on or off apply at the next start).
-        let c = self.config.clipboard.clone();
-        cx.update(|cx| {
-            if cx.has_global::<Clipboard>() {
-                cx.update_global::<Clipboard, _>(|clip, _| {
-                    clip.show_skipped = c.show_skipped;
-                    clip.excluded_apps = c.excluded_apps.iter().map(|a| a.to_lowercase()).collect();
-                    if let Some(watcher) = &clip.watcher {
-                        watcher.set_ignore_private_markers(c.ignore_private_markers);
-                    }
-                });
-            }
-        });
+        if self.config.clipboard != old.clipboard {
+            let show_skipped = self.config.clipboard.show_skipped;
+            let capture =
+                robin_platform::clipboard::CaptureConfig::from_config(&self.config.clipboard);
+            cx.update(|cx| {
+                if cx.has_global::<Clipboard>() {
+                    cx.update_global::<Clipboard, _>(|clip, _| {
+                        clip.show_skipped = show_skipped;
+                        if let Some(watcher) = &clip.watcher {
+                            watcher.update(capture);
+                        }
+                    });
+                }
+            });
+        }
         self.push_config(cx);
         Ok(json!({ "revision": self.revision }))
     }

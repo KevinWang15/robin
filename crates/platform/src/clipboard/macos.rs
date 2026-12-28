@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use arc_swap::ArcSwap;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, msg_send};
@@ -27,7 +28,7 @@ use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL};
 use robin_core::clipboard::{Capture, Content, Skip};
 
 use super::convert::{png_size, strip_html};
-use super::{ClipEvent, ClipEventKind, OnClip, ReadLimits, Target, now_ms};
+use super::{CaptureConfig, ClipEvent, ClipEventKind, OnClip, Target, now_ms};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -71,17 +72,17 @@ pub fn can_paste() -> bool {
 
 pub struct Watcher {
     stop: Arc<AtomicBool>,
-    ignore_private_markers: Arc<AtomicBool>,
+    config: Arc<ArcSwap<CaptureConfig>>,
     write_lock: Mutex<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Watcher {
-    pub fn start(limits: ReadLimits, on_clip: OnClip) -> Result<Self> {
+    pub fn start(config: CaptureConfig, on_clip: OnClip) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
-        let ignore_private_markers = Arc::new(AtomicBool::new(limits.ignore_private_markers));
-        let ignore_flag = ignore_private_markers.clone();
+        let config = Arc::new(ArcSwap::from_pointee(config));
+        let cfg_ref = config.clone();
         let initial_count = autoreleasepool(|_| NSPasteboard::generalPasteboard().changeCount());
         let handle = thread::Builder::new()
             .name("clipboard-watcher".into())
@@ -111,9 +112,8 @@ impl Watcher {
                                 })),
                             });
                         }
-                        let mut read_limits = limits;
-                        read_limits.ignore_private_markers = ignore_flag.load(Ordering::Relaxed);
-                        let kind = read_pasteboard(&pb, &read_limits);
+                        let cfg = cfg_ref.load();
+                        let kind = read_pasteboard(&pb, source_app.as_deref(), &cfg);
                         on_clip(ClipEvent {
                             at,
                             source_app,
@@ -124,14 +124,14 @@ impl Watcher {
             })?;
         Ok(Watcher {
             stop,
-            ignore_private_markers,
+            config,
             write_lock: Mutex::new(()),
             thread: Some(handle),
         })
     }
 
-    pub fn set_ignore_private_markers(&self, ignore: bool) {
-        self.ignore_private_markers.store(ignore, Ordering::Relaxed);
+    pub fn update(&self, config: CaptureConfig) {
+        self.config.store(Arc::new(config));
     }
 
     pub fn write(&self, content: &Content, id: &str) -> Result<()> {
@@ -229,16 +229,25 @@ fn png_to_tiff(png: &[u8]) -> Option<Vec<u8>> {
     Some(tiff.to_vec())
 }
 
-fn read_pasteboard(pb: &NSPasteboard, limits: &ReadLimits) -> ClipEventKind {
+fn read_pasteboard(
+    pb: &NSPasteboard,
+    source_app: Option<&str>,
+    cfg: &CaptureConfig,
+) -> ClipEventKind {
     let skip = |s| ClipEventKind::Captured(Capture::Skipped(s));
-    let types = pasteboard_types(pb);
 
     let own_ty = NSString::from_str(OWN_TYPE);
     if let Some(id) = pb.stringForType(&own_ty) {
         return ClipEventKind::OwnWrite(id.to_string());
     }
 
-    if !limits.ignore_private_markers {
+    if cfg.is_excluded(source_app) {
+        return skip(Skip::ExcludedApp);
+    }
+
+    let types = pasteboard_types(pb);
+
+    if !cfg.ignore_private_markers {
         for marker in PRIVATE_TYPES {
             if has_type(&types, marker) {
                 return skip(Skip::Private((*marker).to_string()));
@@ -256,14 +265,13 @@ fn read_pasteboard(pb: &NSPasteboard, limits: &ReadLimits) -> ClipEventKind {
 
     let html_ty = NSString::from_str(TYPE_HTML);
     let html = pb.dataForType(&html_ty).and_then(|d| {
-        (d.len() <= limits.max_text_bytes)
-            .then(|| String::from_utf8_lossy(&d.to_vec()).into_owned())
+        (d.len() <= cfg.max_text_bytes).then(|| String::from_utf8_lossy(&d.to_vec()).into_owned())
     });
 
     // Text before images: spreadsheets and browsers often attach an image preview too.
     let text_ty = NSString::from_str(TYPE_TEXT);
     if let Some(data) = pb.dataForType(&text_ty) {
-        if data.len() > limits.max_text_bytes {
+        if data.len() > cfg.max_text_bytes {
             return skip(Skip::TooLarge {
                 bytes: data.len() as u64,
             });
@@ -276,7 +284,7 @@ fn read_pasteboard(pb: &NSPasteboard, limits: &ReadLimits) -> ClipEventKind {
 
     let png_ty = NSString::from_str(TYPE_PNG);
     if let Some(data) = pb.dataForType(&png_ty) {
-        if data.len() > limits.max_image_bytes {
+        if data.len() > cfg.max_image_bytes {
             return skip(Skip::TooLarge {
                 bytes: data.len() as u64,
             });
@@ -293,14 +301,14 @@ fn read_pasteboard(pb: &NSPasteboard, limits: &ReadLimits) -> ClipEventKind {
 
     let tiff_ty = NSString::from_str(TYPE_TIFF);
     if let Some(data) = pb.dataForType(&tiff_ty) {
-        if data.len() > limits.max_image_bytes {
+        if data.len() > cfg.max_image_bytes {
             return skip(Skip::TooLarge {
                 bytes: data.len() as u64,
             });
         }
         let tiff = data.to_vec();
         if let Some(png) = tiff_to_png(&tiff) {
-            if png.len() > limits.max_image_bytes {
+            if png.len() > cfg.max_image_bytes {
                 return skip(Skip::TooLarge {
                     bytes: png.len() as u64,
                 });
@@ -456,10 +464,11 @@ pub fn paste_into(target: Target) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn limits() -> ReadLimits {
-        ReadLimits {
+    fn cfg() -> CaptureConfig {
+        CaptureConfig {
             max_text_bytes: 4 << 20,
             max_image_bytes: 64 << 20,
+            excluded_apps: Vec::new(),
             ignore_private_markers: false,
         }
     }
@@ -489,15 +498,16 @@ mod tests {
                 &NSString::from_str(TYPE_HTML),
             );
             assert!(matches!(
-                read_pasteboard(&pb, &limits()),
+                read_pasteboard(&pb, Some("Notes"), &cfg()),
                 ClipEventKind::Captured(Capture::Content(Content::Text { ref text, html: Some(ref h) }))
                 if text == "hello mac" && h == "<b>hello mac</b>"
             ));
 
             // 2. Private markers are skipped by default, and kept when overridden
-            let keep_private = ReadLimits {
+            let keep_private = CaptureConfig {
                 ignore_private_markers: true,
-                ..limits()
+                excluded_apps: vec!["1password".into()],
+                ..cfg()
             };
             for &marker in PRIVATE_TYPES {
                 pb.clearContents();
@@ -508,7 +518,7 @@ mod tests {
                 pb.setData_forType(Some(&NSData::new()), &NSString::from_str(marker));
                 assert!(
                     matches!(
-                        read_pasteboard(&pb, &limits()),
+                        read_pasteboard(&pb, Some("Notes"), &cfg()),
                         ClipEventKind::Captured(Capture::Skipped(Skip::Private(ref m)))
                         if m.as_str() == marker
                     ),
@@ -516,11 +526,19 @@ mod tests {
                 );
                 assert!(
                     matches!(
-                        read_pasteboard(&pb, &keep_private),
+                        read_pasteboard(&pb, Some("Notes"), &keep_private),
                         ClipEventKind::Captured(Capture::Content(Content::Text { ref text, html: None }))
                         if text == "secret"
                     ),
                     "expected {marker} to be captured when ignore_private_markers is true"
+                );
+                // Excluded apps are still skipped before reading even when ignoring private markers.
+                assert!(
+                    matches!(
+                        read_pasteboard(&pb, Some("1Password"), &keep_private),
+                        ClipEventKind::Captured(Capture::Skipped(Skip::ExcludedApp))
+                    ),
+                    "expected excluded app to still be skipped"
                 );
             }
 
@@ -530,13 +548,13 @@ mod tests {
                 &NSString::from_str("0123456789"),
                 &NSString::from_str(TYPE_TEXT),
             );
-            let small = ReadLimits {
+            let small = CaptureConfig {
                 max_text_bytes: 4,
                 max_image_bytes: 4,
-                ignore_private_markers: false,
+                ..cfg()
             };
             assert!(matches!(
-                read_pasteboard(&pb, &small),
+                read_pasteboard(&pb, Some("Notes"), &small),
                 ClipEventKind::Captured(Capture::Skipped(Skip::TooLarge { bytes: 10 }))
             ));
 
@@ -549,7 +567,7 @@ mod tests {
                 &NSString::from_str(TYPE_TIFF),
             );
             assert!(matches!(
-                read_pasteboard(&pb, &limits()),
+                read_pasteboard(&pb, Some("Preview"), &cfg()),
                 ClipEventKind::Captured(Capture::Content(Content::Image {
                     width: 2,
                     height: 1,
@@ -557,7 +575,7 @@ mod tests {
                 }))
             ));
 
-            // 5. OwnWrite round-trip for Text, Image, and Files (still OwnWrite when ignoring private markers)
+            // 5. OwnWrite round-trip for Text, Image, and Files (still OwnWrite even into an excluded app)
             for (id, content) in [
                 (
                     "entry-text",
@@ -578,12 +596,12 @@ mod tests {
             ] {
                 write_pasteboard(&pb, &content, id).unwrap();
                 assert!(
-                    matches!(read_pasteboard(&pb, &limits()), ClipEventKind::OwnWrite(ref got) if got == id),
+                    matches!(read_pasteboard(&pb, Some("Notes"), &cfg()), ClipEventKind::OwnWrite(ref got) if got == id),
                     "expected OwnWrite({id})"
                 );
                 assert!(
-                    matches!(read_pasteboard(&pb, &keep_private), ClipEventKind::OwnWrite(ref got) if got == id),
-                    "expected OwnWrite({id}) with ignore_private_markers"
+                    matches!(read_pasteboard(&pb, Some("1Password"), &keep_private), ClipEventKind::OwnWrite(ref got) if got == id),
+                    "expected OwnWrite({id}) with ignore_private_markers and excluded app"
                 );
             }
 

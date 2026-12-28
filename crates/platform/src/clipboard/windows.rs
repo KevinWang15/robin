@@ -9,12 +9,12 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use arc_swap::ArcSwap;
 use robin_core::clipboard::{Capture, Content, Skip};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
@@ -42,7 +42,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::convert::{dib_to_png, dropfiles, png_size, png_to_dib, strip_html};
-use super::{ClipEvent, ClipEventKind, OnClip, ReadLimits, Target, now_ms};
+use super::{CaptureConfig, ClipEvent, ClipEventKind, OnClip, Target, now_ms};
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
@@ -86,7 +86,7 @@ impl Formats {
 pub struct Watcher {
     /// The message-only window, also the owner for our clipboard writes.
     hwnd: usize,
-    ignore_private_markers: Arc<AtomicBool>,
+    config: Arc<ArcSwap<CaptureConfig>>,
 }
 
 static WAKE: std::sync::OnceLock<SyncSender<()>> = std::sync::OnceLock::new();
@@ -105,7 +105,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 impl Watcher {
-    pub fn start(limits: ReadLimits, on_clip: OnClip) -> Result<Self> {
+    pub fn start(config: CaptureConfig, on_clip: OnClip) -> Result<Self> {
         let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
         if WAKE.set(wake_tx).is_err() {
             bail!("the clipboard watcher is already running");
@@ -148,8 +148,8 @@ impl Watcher {
                 }
             })?;
         let hwnd = hwnd_rx.recv()?.map_err(anyhow::Error::msg)?;
-        let ignore_private_markers = Arc::new(AtomicBool::new(limits.ignore_private_markers));
-        let ignore_flag = ignore_private_markers.clone();
+        let config = Arc::new(ArcSwap::from_pointee(config));
+        let cfg_ref = config.clone();
         thread::Builder::new()
             .name("clipboard-reader".into())
             .spawn(move || {
@@ -161,9 +161,8 @@ impl Watcher {
                         continue;
                     }
                     let at = now_ms();
-                    let mut read_limits = limits;
-                    read_limits.ignore_private_markers = ignore_flag.load(Ordering::Relaxed);
-                    let (source_app, kind) = read(hwnd, &formats, &read_limits);
+                    let cfg = cfg_ref.load();
+                    let (source_app, kind) = read(hwnd, &formats, &cfg);
                     // Reading can render delayed formats, which bumps the number again.
                     last_seq = unsafe { GetClipboardSequenceNumber() };
                     on_clip(ClipEvent {
@@ -173,14 +172,11 @@ impl Watcher {
                     });
                 }
             })?;
-        Ok(Watcher {
-            hwnd,
-            ignore_private_markers,
-        })
+        Ok(Watcher { hwnd, config })
     }
 
-    pub fn set_ignore_private_markers(&self, ignore: bool) {
-        self.ignore_private_markers.store(ignore, Ordering::Relaxed);
+    pub fn update(&self, config: CaptureConfig) {
+        self.config.store(Arc::new(config));
     }
 
     pub fn write(&self, content: &Content, id: &str) -> Result<()> {
@@ -356,7 +352,7 @@ fn should_skip_private(
     None
 }
 
-fn read(owner: usize, f: &Formats, limits: &ReadLimits) -> (Option<String>, ClipEventKind) {
+fn read(owner: usize, f: &Formats, cfg: &CaptureConfig) -> (Option<String>, ClipEventKind) {
     let skip = |s| ClipEventKind::Captured(Capture::Skipped(s));
     let Some(_open) = open(owner as HWND) else {
         return (
@@ -377,18 +373,21 @@ fn read(owner: usize, f: &Formats, limits: &ReadLimits) -> (Option<String>, Clip
             ),
         );
     }
+    if cfg.is_excluded(app.as_deref()) {
+        return (app, skip(Skip::ExcludedApp));
+    }
     if let Some(s) = should_skip_private(
-        limits.ignore_private_markers,
+        cfg.ignore_private_markers,
         || has(f.exclude),
         || has(f.viewer_ignore),
         || data(f.history, 16).and_then(Result::ok),
     ) {
         return (app, skip(s));
     }
-    (app, ClipEventKind::Captured(read_content(f, limits)))
+    (app, ClipEventKind::Captured(read_content(f, cfg)))
 }
 
-fn read_content(f: &Formats, limits: &ReadLimits) -> Capture {
+fn read_content(f: &Formats, cfg: &CaptureConfig) -> Capture {
     // Files first: Explorer also offers file names as text.
     if has(CF_HDROP) {
         let files = unsafe {
@@ -411,7 +410,7 @@ fn read_content(f: &Formats, limits: &ReadLimits) -> Capture {
             return Capture::Content(Content::Files(files));
         }
     }
-    let html = match data(f.html, limits.max_text_bytes) {
+    let html = match data(f.html, cfg.max_text_bytes) {
         Some(Ok(b)) => Some(
             String::from_utf8_lossy(&b)
                 .trim_end_matches('\0')
@@ -420,7 +419,7 @@ fn read_content(f: &Formats, limits: &ReadLimits) -> Capture {
         _ => None,
     };
     // Text before images: Excel and Word offer a picture of the cells too.
-    match data(CF_UNICODETEXT, limits.max_text_bytes * 2) {
+    match data(CF_UNICODETEXT, cfg.max_text_bytes * 2) {
         Some(Ok(b)) => {
             let units: Vec<u16> = b
                 .as_chunks::<2>()
@@ -437,7 +436,7 @@ fn read_content(f: &Formats, limits: &ReadLimits) -> Capture {
         Some(Err(bytes)) => return Capture::Skipped(Skip::TooLarge { bytes: bytes / 2 }),
         None => {}
     }
-    match data(f.png, limits.max_image_bytes) {
+    match data(f.png, cfg.max_image_bytes) {
         Some(Ok(png)) => {
             if let Some((w, h)) = png_size(&png) {
                 return Capture::Content(Content::Image {
@@ -451,7 +450,7 @@ fn read_content(f: &Formats, limits: &ReadLimits) -> Capture {
         None => {}
     }
     for fmt in [CF_DIBV5, CF_DIB] {
-        match data(fmt, limits.max_image_bytes) {
+        match data(fmt, cfg.max_image_bytes) {
             Some(Ok(dib)) => {
                 if let Some(c) = dib_to_png(&dib) {
                     return Capture::Content(c);
